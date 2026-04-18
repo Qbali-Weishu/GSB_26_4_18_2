@@ -2,7 +2,7 @@ import threading
 import time
 import uuid
 import concurrent.futures
-from typing import Any, Callable, Dict, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 import heapq
@@ -11,6 +11,16 @@ from collections import OrderedDict
 
 
 logger = logging.getLogger(__name__)
+
+
+SYSTEM_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
+    KeyboardInterrupt,
+    SystemExit,
+    GeneratorExit,
+    MemoryError,
+    RecursionError,
+)
+"""系统级异常，不应被重试机制捕获"""
 
 
 class CacheException(Exception):
@@ -113,10 +123,15 @@ class Call:
         self.callers: int = 0  # 等待此调用的请求数
 
 
+class SingleflightShutdownError(CacheException):
+    """Singleflight已关闭异常"""
+    pass
+
+
 class Singleflight:
     """
     增强版Singleflight模式实现
-    支持：超时控制、上下文传递、调用统计
+    支持：超时控制、上下文传递、调用统计、优雅关闭
     """
     
     def __init__(self, max_workers: int = 10):
@@ -131,6 +146,17 @@ class Singleflight:
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._max_workers = max_workers
         self._executor_lock = threading.Lock()
+        
+        self._is_shutting_down: bool = False
+        self._shutdown_lock = threading.Lock()
+        self._all_done_event = threading.Event()
+        self._all_done_event.set()
+    
+    def _check_shutdown(self):
+        """检查是否已关闭，如果已关闭则抛出异常"""
+        with self._shutdown_lock:
+            if self._is_shutting_down:
+                raise SingleflightShutdownError("Singleflight已关闭，不接受新请求")
     
     def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
         """获取或创建线程池（懒加载）"""
@@ -141,6 +167,14 @@ class Singleflight:
                     thread_name_prefix="singleflight"
                 )
             return self._executor
+    
+    def _update_all_done_event(self):
+        """更新 all_done_event 状态"""
+        with self._lock:
+            if len(self._calls) == 0 and self._all_done_event.is_set():
+                self._all_done_event.set()
+            elif len(self._calls) > 0:
+                self._all_done_event.clear()
     
     def do(
         self, 
@@ -160,9 +194,12 @@ class Singleflight:
             (结果, 是否是实际执行的调用)
             
         Raises:
+            SingleflightShutdownError: 已关闭不接受新请求
             LoaderTimeoutError: 等待超时
             Exception: 回源函数抛出的异常
         """
+        self._check_shutdown()
+        
         with self._lock:
             if key in self._calls:
                 # 已有正在执行的调用，加入等待
@@ -175,6 +212,7 @@ class Singleflight:
                 call.callers = 1
                 self._calls[key] = call
                 is_actual = True
+                self._all_done_event.clear()
         
         if is_actual:
             # 实际执行函数
@@ -192,7 +230,6 @@ class Singleflight:
                         call.exc = LoaderTimeoutError(
                             f"回源函数执行超时，key={key}, timeout={timeout}s"
                         )
-                        # 取消future（但不中断正在执行的线程）
                         future.cancel()
             except Exception as e:
                 if call.exc is None:
@@ -204,6 +241,8 @@ class Singleflight:
                 with self._lock:
                     if key in self._calls and self._calls[key] is call:
                         del self._calls[key]
+                    if len(self._calls) == 0:
+                        self._all_done_event.set()
             
             if call.exc is not None:
                 raise call.exc
@@ -230,12 +269,59 @@ class Singleflight:
         with self._lock:
             return len(self._calls)
     
-    def shutdown(self, wait: bool = True):
-        """关闭线程池"""
+    def is_shutting_down(self) -> bool:
+        """检查是否正在关闭"""
+        with self._shutdown_lock:
+            return self._is_shutting_down
+    
+    def shutdown(self, timeout: Optional[float] = None) -> bool:
+        """
+        优雅关闭Singleflight
+        
+        1. 标记不接受新请求
+        2. 等待正在执行的任务完成（或超时）
+        3. 关闭线程池
+        
+        Args:
+            timeout: 等待完成的超时时间（秒），None表示无限等待
+            
+        Returns:
+            True: 所有任务优雅完成
+            False: 超时后强制关闭
+        """
+        with self._shutdown_lock:
+            if self._is_shutting_down:
+                return True
+            self._is_shutting_down = True
+        
+        logger.debug("Singleflight开始优雅关闭...")
+        
+        gracefully_closed = True
+        
+        if timeout is None:
+            # 无限等待
+            self._all_done_event.wait()
+        else:
+            # 等待指定时间
+            if not self._all_done_event.wait(timeout=timeout):
+                gracefully_closed = False
+                logger.warning(f"Singleflight关闭超时({timeout}s)，强制关闭")
+        
+        # 关闭线程池
         with self._executor_lock:
             if self._executor is not None and not self._executor._shutdown:
-                self._executor.shutdown(wait=wait)
+                if gracefully_closed:
+                    self._executor.shutdown(wait=True)
+                else:
+                    self._executor.shutdown(wait=False)
                 self._executor = None
+        
+        if gracefully_closed:
+            logger.debug("Singleflight优雅关闭完成")
+        else:
+            logger.debug("Singleflight强制关闭完成")
+        
+        return gracefully_closed
 
 
 class TTLCache:
@@ -550,6 +636,8 @@ class TTLCache:
     ) -> Any:
         """
         带重试机制执行函数
+        
+        注意：系统级异常（KeyboardInterrupt、SystemExit等）不会被重试，会立即抛出
         """
         retry_config = config.retry_config or RetryConfig(max_attempts=1)
         last_exception: Optional[Exception] = None
@@ -557,6 +645,9 @@ class TTLCache:
         for attempt in range(retry_config.max_attempts):
             try:
                 return fn()
+            except SYSTEM_EXCEPTIONS:
+                # 系统级异常，立即重新抛出，不重试
+                raise
             except Exception as e:
                 last_exception = e
                 
@@ -758,14 +849,26 @@ class TTLCache:
                 }
             }
     
-    def stop(self):
-        """停止后台清理线程和Singleflight线程池"""
+    def stop(self, shutdown_timeout: Optional[float] = 5.0) -> bool:
+        """
+        停止缓存系统
+        
+        Args:
+            shutdown_timeout: Singleflight优雅关闭的超时时间（秒），None表示无限等待
+            
+        Returns:
+            True: 所有任务优雅完成
+            False: 超时后强制关闭
+        """
+        # 停止后台清理线程
         if self._cleanup_thread and self._cleanup_thread.is_alive():
             self._stop_cleanup.set()
             self._cleanup_thread.join(timeout=2.0)
         
-        # 关闭Singleflight线程池
-        self._singleflight.shutdown(wait=False)
+        # 优雅关闭Singleflight线程池
+        gracefully_closed = self._singleflight.shutdown(timeout=shutdown_timeout)
+        
+        return gracefully_closed
     
     def __enter__(self):
         return self
