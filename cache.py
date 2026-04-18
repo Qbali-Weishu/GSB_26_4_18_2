@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import heapq
 import logging
+from collections import OrderedDict
 
 
 logger = logging.getLogger(__name__)
@@ -118,9 +119,28 @@ class Singleflight:
     支持：超时控制、上下文传递、调用统计
     """
     
-    def __init__(self):
+    def __init__(self, max_workers: int = 10):
+        """
+        初始化Singleflight
+        
+        Args:
+            max_workers: 线程池最大工作线程数
+        """
         self._calls: Dict[str, Call] = {}
         self._lock = threading.Lock()
+        self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._max_workers = max_workers
+        self._executor_lock = threading.Lock()
+    
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """获取或创建线程池（懒加载）"""
+        with self._executor_lock:
+            if self._executor is None or self._executor._shutdown:
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="singleflight"
+                )
+            return self._executor
     
     def do(
         self, 
@@ -163,17 +183,17 @@ class Singleflight:
                     # 无超时，直接执行
                     call.result = fn()
                 else:
-                    # 有超时，使用线程池执行
-                    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    # 有超时，使用复用的线程池执行
+                    executor = self._get_executor()
+                    future = executor.submit(fn)
                     try:
-                        future = executor.submit(fn)
                         call.result = future.result(timeout=timeout)
                     except concurrent.futures.TimeoutError:
                         call.exc = LoaderTimeoutError(
                             f"回源函数执行超时，key={key}, timeout={timeout}s"
                         )
-                    finally:
-                        executor.shutdown(wait=False)
+                        # 取消future（但不中断正在执行的线程）
+                        future.cancel()
             except Exception as e:
                 if call.exc is None:
                     call.exc = e
@@ -209,6 +229,13 @@ class Singleflight:
         """获取当前活跃的调用数量"""
         with self._lock:
             return len(self._calls)
+    
+    def shutdown(self, wait: bool = True):
+        """关闭线程池"""
+        with self._executor_lock:
+            if self._executor is not None and not self._executor._shutdown:
+                self._executor.shutdown(wait=wait)
+                self._executor = None
 
 
 class TTLCache:
@@ -229,6 +256,8 @@ class TTLCache:
         cleanup_interval: float = 5.0,
         max_size: Optional[int] = None,
         heap_compaction_threshold: float = 2.0,
+        stale_cache_max_size: int = 1000,
+        singleflight_max_workers: int = 10,
     ):
         """
         初始化缓存
@@ -238,12 +267,15 @@ class TTLCache:
             cleanup_interval: 后台清理线程的检查间隔（秒）
             max_size: 最大缓存条目数，None表示无限制
             heap_compaction_threshold: 堆压缩阈值（无效项/有效项的比例）
+            stale_cache_max_size: stale缓存的最大条目数，超过时LRU淘汰
+            singleflight_max_workers: Singleflight线程池最大工作线程数
         """
         self._cache: Dict[str, CacheEntry] = {}
         self._lock = threading.RLock()
         self._default_ttl = default_ttl
         self._max_size = max_size
         self._heap_compaction_threshold = heap_compaction_threshold
+        self._stale_cache_max_size = stale_cache_max_size
         
         # 版本号生成器，用于标记缓存项版本
         self._generation: int = 0
@@ -257,7 +289,7 @@ class TTLCache:
         self._metrics_lock = threading.Lock()
         
         # Singleflight实例
-        self._singleflight = Singleflight()
+        self._singleflight = Singleflight(max_workers=singleflight_max_workers)
         
         # 后台清理线程
         self._cleanup_thread: Optional[threading.Thread] = None
@@ -265,8 +297,8 @@ class TTLCache:
         self._stop_cleanup = threading.Event()
         self._start_cleanup_thread()
         
-        # 用于存储过期值（降级时使用）
-        self._stale_cache: Dict[str, Any] = {}
+        # 用于存储过期值（降级时使用）- OrderedDict实现LRU
+        self._stale_cache: OrderedDict = OrderedDict()
     
     def _next_generation(self) -> int:
         """生成下一个版本号"""
@@ -280,6 +312,40 @@ class TTLCache:
             if hasattr(self._metrics, metric_name):
                 current = getattr(self._metrics, metric_name)
                 setattr(self._metrics, metric_name, current + increment)
+    
+    def _add_to_stale_cache(self, key: str, value: Any):
+        """
+        添加值到stale_cache，带LRU淘汰
+        
+        必须在持有锁的情况下调用
+        """
+        if value is None:
+            return
+        
+        # 如果key已存在，先删除（重新插入会移到末尾）
+        if key in self._stale_cache:
+            del self._stale_cache[key]
+        
+        # 添加到末尾（最新）
+        self._stale_cache[key] = value
+        
+        # 检查是否超过容量，超过则淘汰最老的（开头）
+        while len(self._stale_cache) > self._stale_cache_max_size:
+            self._stale_cache.popitem(last=False)
+    
+    def _get_from_stale_cache(self, key: str) -> Optional[Any]:
+        """
+        从stale_cache获取值，访问时移到末尾（LRU）
+        
+        必须在持有锁的情况下调用
+        """
+        if key not in self._stale_cache:
+            return None
+        
+        # 获取值并移到末尾（表示最近使用）
+        value = self._stale_cache.pop(key)
+        self._stale_cache[key] = value
+        return value
     
     def _start_cleanup_thread(self):
         """启动后台清理线程"""
@@ -324,9 +390,8 @@ class TTLCache:
                     cache_entry = self._cache[heap_entry.key]
                     if cache_entry.generation == heap_entry.generation:
                         # 版本号匹配，确实已过期
-                        # 保存到stale_cache用于降级
-                        if cache_entry.value is not None:
-                            self._stale_cache[heap_entry.key] = cache_entry.value
+                        # 保存到stale_cache用于降级（带LRU淘汰）
+                        self._add_to_stale_cache(heap_entry.key, cache_entry.value)
                         # 从主缓存删除
                         del self._cache[heap_entry.key]
                         cleaned_count += 1
@@ -432,8 +497,7 @@ class TTLCache:
                 cache_entry = self._cache[heap_entry.key]
                 if cache_entry.generation == heap_entry.generation:
                     # 找到有效项，淘汰它
-                    if cache_entry.value is not None:
-                        self._stale_cache[heap_entry.key] = cache_entry.value
+                    self._add_to_stale_cache(heap_entry.key, cache_entry.value)
                     del self._cache[heap_entry.key]
                     heapq.heappop(self._expiration_heap)
                     return
@@ -445,8 +509,7 @@ class TTLCache:
         if self._cache:
             key = next(iter(self._cache.keys()))
             entry = self._cache[key]
-            if entry.value is not None:
-                self._stale_cache[key] = entry.value
+            self._add_to_stale_cache(key, entry.value)
             del self._cache[key]
     
     def get(self, key: str, default: Any = None) -> Any:
@@ -577,8 +640,9 @@ class TTLCache:
                     return config.fallback_value
                 elif config.fallback_strategy == FallbackStrategy.RETURN_STALE:
                     with self._lock:
-                        if key in self._stale_cache:
-                            return self._stale_cache[key]
+                        stale_value = self._get_from_stale_cache(key)
+                        if stale_value is not None:
+                            return stale_value
                     return config.fallback_value
                 elif config.fallback_strategy == FallbackStrategy.RAISE_EXCEPTION:
                     if isinstance(e, LoaderTimeoutError):
@@ -605,8 +669,9 @@ class TTLCache:
                 return config.fallback_value
             elif config.fallback_strategy == FallbackStrategy.RETURN_STALE:
                 with self._lock:
-                    if key in self._stale_cache:
-                        return self._stale_cache[key]
+                    stale_value = self._get_from_stale_cache(key)
+                    if stale_value is not None:
+                        return stale_value
                 return config.fallback_value
             else:
                 raise
@@ -623,10 +688,9 @@ class TTLCache:
         """
         with self._lock:
             if key in self._cache:
-                # 保存到stale_cache
+                # 保存到stale_cache（带LRU淘汰）
                 entry = self._cache[key]
-                if entry.value is not None:
-                    self._stale_cache[key] = entry.value
+                self._add_to_stale_cache(key, entry.value)
                 # 从主缓存删除
                 del self._cache[key]
                 # 注意：堆中的旧项会在清理时被忽略
@@ -636,13 +700,10 @@ class TTLCache:
     def clear(self):
         """清空所有缓存"""
         with self._lock:
-            # 保存所有值到stale_cache
-            for key, entry in self._cache.items():
-                if entry.value is not None:
-                    self._stale_cache[key] = entry.value
-            # 清空主缓存和堆
+            # 清空所有缓存（包括stale_cache，避免垃圾堆积）
             self._cache.clear()
             self._expiration_heap.clear()
+            self._stale_cache.clear()
     
     def __contains__(self, key: str) -> bool:
         """
@@ -698,10 +759,13 @@ class TTLCache:
             }
     
     def stop(self):
-        """停止后台清理线程"""
+        """停止后台清理线程和Singleflight线程池"""
         if self._cleanup_thread and self._cleanup_thread.is_alive():
             self._stop_cleanup.set()
             self._cleanup_thread.join(timeout=2.0)
+        
+        # 关闭Singleflight线程池
+        self._singleflight.shutdown(wait=False)
     
     def __enter__(self):
         return self
